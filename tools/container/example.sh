@@ -26,7 +26,7 @@ cmake --build "$GS" > "$OUT/logs/glslang-build.log" 2>&1 || { grep -E 'error|FAI
 log "compile"
 # the Khronos GL ES headers are plain declarations: take the container's, without its other system headers
 rm -rf "$W/gles-inc"; mkdir -p "$W/gles-inc"; cp -r /usr/include/GLES2 /usr/include/GLES3 /usr/include/KHR "$W/gles-inc/"
-for s in src/glesvk_core src/glesvk_gl src/glesvk_xlate src/vk_trampolines src/ps5_present src/ps5_pad example/scene example/panel example/main_ps5; do
+for s in src/glesvk_core src/glesvk_gl src/glesvk_xlate src/vk_trampolines src/ps5_present src/ps5_pad example/scene example/panel example/frame_graph example/main_ps5; do
     o=$W/$(basename "$s").o
     "$SDK/bin/prospero-clang++" -std=gnu++20 -O2 -g -DNDEBUG -Wall -Wno-unused-function -DGLESVK_PS5=1 \
         -I/work/include -I/work/src -I"$RADV/include" -I"$W/gles-inc" -I"$GSRC" \
@@ -63,7 +63,7 @@ radv_link_recipe "$VK" "$SDK" "$RADV/lib/libvulkan_radeon.ps5.a" || exit 2
     --version-script "$native/app-symbols.map" --version-script "$W/compat-local.map" --exclude-libs=ALL \
     -e _start -o "$W/llvm-pie.elf" \
     "$W/app_crt.o" "$W/_setjmp.o" "$W/ps5_title_compat.o" "$W/ps5_link_compat.o" \
-    "$W/scene.o" "$W/panel.o" "$W/main_ps5.o" --start-group "$W/libglesvk.a" "${GLSLANG_LIBS[@]}" --end-group \
+    "$W/scene.o" "$W/panel.o" "$W/frame_graph.o" "$W/main_ps5.o" --start-group "$W/libglesvk.a" "${GLSLANG_LIBS[@]}" --end-group \
     "$W/stubs/libSceAgc.so" "$W/stubs/libSceAgcDriver.so" \
     "${radv_link_inputs[@]}" \
     --as-needed "$SDK"/target/lib/*.so > "$OUT/logs/link-title.log" 2>&1 ||

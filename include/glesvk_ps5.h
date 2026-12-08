@@ -9,6 +9,13 @@ extern "C" {
 // that holds your frame. The splash screen is dismissed after the first frame. Returns 0 on failure.
 int glesvk_ps5_open(int mode_height);
 
+// A picture laid over every frame, at the display's resolution. The function is called once a frame and returns
+// B8G8R8A8 pixels (w * h, rows top down) with their place on the display, or null for nothing. At most
+// GLESVK_PS5_OVERLAY_BYTES.
+#define GLESVK_PS5_OVERLAY_BYTES (1024 * 320 * 4)
+typedef const unsigned* (*glesvk_ps5_OverlayFn)(int display_w, int display_h, int* x, int* y, int* w, int* h);
+void glesvk_ps5_set_overlay(glesvk_ps5_OverlayFn fn);
+
 #ifdef __cplusplus
 }
 #endif

@@ -52,6 +52,7 @@ struct SamplerParams
 {
 	GLenum	MinF = GL_NEAREST_MIPMAP_LINEAR, MagF = GL_LINEAR, WrapS = GL_REPEAT, WrapT = GL_REPEAT, WrapR = GL_REPEAT;
 	float	Aniso = 1.f;
+	float	MaxLevel = 1000.f;	// highest level uploaded through glTexImage2D
 };
 
 struct Texture
@@ -150,7 +151,7 @@ struct GLState
 	UboBinding	Ubo[16];
 	bool		Blend = false, Cull = false, DepthTest = false, Scissor = false, PolyOffset = false;
 	GLenum		SrcRGB = GL_ONE, DstRGB = GL_ZERO, SrcA = GL_ONE, DstA = GL_ZERO;
-	GLenum		DepthFunc = GL_LESS, CullFace = GL_BACK;
+	GLenum		DepthFunc = GL_LESS, CullFace = GL_BACK, FrontFace = GL_CCW;
 	bool		DepthMask = true;
 	bool		ColorMask[4] = {true, true, true, true};
 	float		DepthNear = 0.f, DepthFar = 1.f;
@@ -174,6 +175,7 @@ GLState				S;
 VertexArray			DefaultVAO;
 
 Image				Back;				// framebuffer 0
+Image				BackDepth;
 int					BackW = 0, BackH = 0;
 glesvk_PresentFn	PresentFn = nullptr;
 glesvk_PresentImageFn	PresentImageFn = nullptr;
@@ -356,7 +358,7 @@ Targets CurrentTargets(GLuint FbId)
 	if( FbId == 0 )
 	{
 		if( !Back.Img ) return T;
-		T.Color[0] = &Back; T.NumColor = 1; T.W = Back.Width; T.H = Back.Height; T.Valid = true;
+		T.Color[0] = &Back; T.NumColor = 1; T.Depth = BackDepth.Img ? &BackDepth : nullptr; T.W = Back.Width; T.H = Back.Height; T.Valid = true;
 		return T;
 	}
 	Framebuffer* F = Framebuffers.Get(FbId);
@@ -445,7 +447,7 @@ VkFormat FormatOf(GLenum F)
 {
 	switch( F )
 	{
-	case GL_RGBA8:		return VK_FORMAT_R8G8B8A8_UNORM;
+	case GL_RGBA8: case GL_RGB8: case GL_RGB565: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA: case GL_RGB: return VK_FORMAT_R8G8B8A8_UNORM;
 	case GL_RG8:		return VK_FORMAT_R8G8_UNORM;
 	case GL_R16F:		return VK_FORMAT_R16_SFLOAT;
 	case GL_R32F:		return VK_FORMAT_R32_SFLOAT;
@@ -453,7 +455,7 @@ VkFormat FormatOf(GLenum F)
 	case GL_RGBA32F:	return VK_FORMAT_R32G32B32A32_SFLOAT;
 	case GL_R11F_G11F_B10F:	return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 	case GL_RGB10_A2:	return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-	case GL_DEPTH24_STENCIL8: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32F: return VK_FORMAT_D32_SFLOAT;
+	case GL_DEPTH24_STENCIL8: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32F: return VK_FORMAT_D32_SFLOAT;
 	case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 	case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return VK_FORMAT_BC2_UNORM_BLOCK;
 	case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return VK_FORMAT_BC3_UNORM_BLOCK;
@@ -508,7 +510,7 @@ VkSampler GetSampler(const SamplerParams& P)
 	CI.anisotropyEnable = D.SupportsAniso && P.Aniso > 1.f;
 	CI.maxAnisotropy = std::min(P.Aniso, D.Props.limits.maxSamplerAnisotropy);
 	CI.minLod = 0.f;
-	CI.maxLod = Mips ? VK_LOD_CLAMP_NONE : 0.25f;
+	CI.maxLod = Mips ? (P.MaxLevel < 1000.f ? P.MaxLevel : VK_LOD_CLAMP_NONE) : 0.25f;
 	CI.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 	VkSampler Sm;
 	VKC(vkCreateSampler(D.Dev, &CI, nullptr, &Sm));
@@ -584,7 +586,7 @@ struct PipelineKey
 	uint32_t	BlendEnable, Src[2], Dst[2];
 	uint32_t	ColorMask[4];
 	uint32_t	DepthTest, DepthWrite, DepthFunc, HasDepth;
-	uint32_t	CullMode, Bias;
+	uint32_t	CullMode, Bias, FrontFace;
 	struct { uint32_t Format, Stride, Rate; } Attr[16];
 };
 
@@ -616,7 +618,7 @@ Image* SampledImage(const UniformInfo& U, int Unit, VkSampler& Sm)
 	GLuint Id = U.Base == BaseType::SamplerCube ? S.TexCube[Unit] : S.Tex2D[Unit];
 	if( Id ) Tx = Textures.Get(Id);
 	SamplerParams SP = Tx ? Tx->P : SamplerParams();
-	if( S.Samp[Unit] ) { SamplerObj* O = Samplers.Get(S.Samp[Unit]); if( O ) SP = O->P; }
+	if( S.Samp[Unit] ) { SamplerObj* O = Samplers.Get(S.Samp[Unit]); if( O ) { float M = SP.MaxLevel; SP = O->P; SP.MaxLevel = M; } }
 	Sm = GetSampler(SP);
 	if( Tx && Tx->Has ) return &Tx->Img;
 	return U.Base == BaseType::SamplerCube ? &DummyImageCube : &DummyImage2D;
@@ -764,6 +766,7 @@ void DoDraw(GLenum Mode, GLsizei Count, bool Indexed, GLenum IndexType, uintptr_
 	K.DepthTest = S.DepthTest && T.Depth; K.DepthWrite = S.DepthMask && T.Depth; K.DepthFunc = S.DepthFunc;
 	K.CullMode = S.Cull ? S.CullFace : 0;
 	K.Bias = S.PolyOffset;
+	K.FrontFace = S.FrontFace;
 	static std::vector<int> Locs;
 	Locs.clear();
 	for( int L : P->T.AttribLocations ) if( L < 16 && std::find(Locs.begin(), Locs.end(), L) == Locs.end() ) Locs.push_back(L);
@@ -813,7 +816,7 @@ void DoDraw(GLenum Mode, GLsizei Count, bool Indexed, GLenum IndexType, uintptr_
 		VkPipelineRasterizationStateCreateInfo RS{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
 		RS.polygonMode = VK_POLYGON_MODE_FILL;
 		RS.cullMode = !S.Cull ? VK_CULL_MODE_NONE : S.CullFace == GL_FRONT ? VK_CULL_MODE_FRONT_BIT : S.CullFace == GL_BACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_AND_BACK;
-		RS.frontFace = VK_FRONT_FACE_CLOCKWISE;	// GL's counter-clockwise, seen without a y flip
+		RS.frontFace = S.FrontFace == GL_CW ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;	// GL's counter-clockwise, seen without a y flip
 		RS.depthBiasEnable = S.PolyOffset;
 		RS.lineWidth = 1.f;
 		VkPipelineMultisampleStateCreateInfo MS{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -1106,11 +1109,15 @@ void glesvk_SetWindowSize(int Width, int Height)
 		EndPass();
 		DestroyImage(Back);
 		Back = Image();
+		DestroyImage(BackDepth);
+		BackDepth = Image();
 	}
 	BackW = Width; BackH = Height;
 	if( !CreateImage(Back, VK_FORMAT_R8G8B8A8_UNORM, Width, Height, 1, 1, false,
 		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) )
 		Fatal("default framebuffer", Width);
+	if( !CreateImage(BackDepth, VK_FORMAT_D32_SFLOAT, Width, Height, 1, 1, false, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) )
+		Fatal("default depth buffer", Width);
 	S.ViewportSet = false;
 }
 
@@ -1209,6 +1216,22 @@ void* glesvk_GetProcAddress(const char* Name)
 
 GLF(GLenum) glGetError(void) { GLenum E = LastError; LastError = GL_NO_ERROR; return E; }
 
+static const std::vector<const char*>& Extensions()
+{
+	static std::vector<const char*> L;
+	if( L.empty() )
+	{
+		L = {"GL_OES_element_index_uint", "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_texture_npot", "GL_EXT_texture_format_BGRA8888"};
+		if( D.SupportsAniso ) L.push_back("GL_EXT_texture_filter_anisotropic");
+		if( D.SupportsBC ) L.push_back("GL_EXT_texture_compression_s3tc");
+	}
+	return L;
+}
+GLF(const GLubyte*) glGetStringi(GLenum Name, GLuint I)
+{
+	return (const GLubyte*)(Name == GL_EXTENSIONS && I < Extensions().size() ? Extensions()[I] : "");
+}
+
 GLF(const GLubyte*) glGetString(GLenum Name)
 {
 	static std::string Renderer;
@@ -1216,6 +1239,7 @@ GLF(const GLubyte*) glGetString(GLenum Name)
 	switch( Name )
 	{
 	case GL_VENDOR: return (const GLubyte*)"GLES-PS5-GPU";
+	case GL_EXTENSIONS: return (const GLubyte*)"";
 	case GL_RENDERER: return (const GLubyte*)Renderer.c_str();
 	case GL_VERSION: return (const GLubyte*)"OpenGL ES 3.0 GLESVK";
 	case GL_SHADING_LANGUAGE_VERSION: return (const GLubyte*)"OpenGL ES GLSL ES 3.00";
@@ -1230,6 +1254,15 @@ GLF(void) glGetIntegerv(GLenum Name, GLint* V)
 	case GL_MAX_TEXTURE_SIZE: *V = (GLint)D.Props.limits.maxImageDimension2D; break;
 	case GL_MAX_SAMPLES: *V = 0; break;	// no multisampling yet
 	case GL_NUM_PROGRAM_BINARY_FORMATS: *V = 0; break;
+	case GL_MAJOR_VERSION: *V = 3; break;
+	case GL_MINOR_VERSION: *V = 0; break;
+	case GL_NUM_EXTENSIONS: *V = (GLint)Extensions().size(); break;
+	case GL_MAX_RENDERBUFFER_SIZE: *V = (GLint)D.Props.limits.maxImageDimension2D; break;
+	case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: *V = 16; break;
+	case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *V = 32; break;
+	case GL_MAX_VERTEX_ATTRIBS: *V = 16; break;
+	case GL_MAX_VERTEX_UNIFORM_VECTORS: case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *V = 1024; break;
+	case GL_MAX_VARYING_VECTORS: *V = 16; break;
 	default: *V = 0;
 	}
 }
@@ -1457,6 +1490,7 @@ static void ApplyParam(SamplerParams& P, GLenum Name, GLfloat V)
 	}
 }
 GLF(void) glTexParameteri(GLenum Target, GLenum Name, GLint V) { if( Texture* T = CurTexture(Target) ) ApplyParam(T->P, Name, (float)V); }
+GLF(void) glTexParameterf(GLenum Target, GLenum Name, GLfloat V) { if( Texture* T = CurTexture(Target) ) ApplyParam(T->P, Name, V); }
 
 GLF(void) glTexStorage2D(GLenum Target, GLsizei Levels, GLenum IFormat, GLsizei W, GLsizei H)
 {
@@ -1609,6 +1643,37 @@ GLF(void) glDrawBuffers(GLsizei N, const GLenum* Bufs)
 }
 GLF(void) glReadBuffer(GLenum B) { if( Framebuffer* F = Framebuffers.Get(S.ReadFB) ) F->ReadBuf = B; }
 GLF(void) glInvalidateFramebuffer(GLenum, GLsizei, const GLenum*) {}
+
+GLF(void) glFinish(void)
+{
+	if( !glesvk_Init() ) return;
+	EndPass();
+	Flush(true);
+}
+
+// Each level blitted from the one above it, the whole image in GENERAL meanwhile.
+GLF(void) glGenerateMipmap(GLenum Target)
+{
+	Texture* T = CurTexture(Target);
+	if( !T || !T->Has || T->Img.Levels < 2 || T->Img.Depth || IsCompressed(T->Img.Format) ) return;
+	Image& I = T->Img;
+	EndPass();
+	Transition(I, VK_IMAGE_LAYOUT_GENERAL);
+	for( int L = 1; L < I.Levels; L++ )
+	{
+		VkMemoryBarrier M{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		M.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		M.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(D.Cb(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &M, 0, nullptr, 0, nullptr);
+		VkImageBlit B{};
+		B.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)L - 1, 0, (uint32_t)I.Layers};
+		B.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)L, 0, (uint32_t)I.Layers};
+		B.srcOffsets[1] = {std::max(1, I.Width >> (L - 1)), std::max(1, I.Height >> (L - 1)), 1};
+		B.dstOffsets[1] = {std::max(1, I.Width >> L), std::max(1, I.Height >> L), 1};
+		vkCmdBlitImage(D.Cb(), I.Img, VK_IMAGE_LAYOUT_GENERAL, I.Img, VK_IMAGE_LAYOUT_GENERAL, 1, &B, VK_FILTER_LINEAR);
+	}
+	T->P.MaxLevel = (float)(I.Levels - 1);
+}
 
 GLF(void) glBlitFramebuffer(GLint SX0, GLint SY0, GLint SX1, GLint SY1, GLint DX0, GLint DY0, GLint DX1, GLint DY1, GLbitfield Mask, GLenum Filter)
 {
@@ -1842,6 +1907,7 @@ GLF(void) glUniform2f(GLint L, GLfloat X, GLfloat Y) { GLfloat V[2] = {X, Y}; Wr
 GLF(void) glUniform4f(GLint L, GLfloat X, GLfloat Y, GLfloat Z, GLfloat W) { GLfloat V[4] = {X, Y, Z, W}; WriteUniform(L, 1, V, 4, 1); }
 GLF(void) glUniform3fv(GLint L, GLsizei N, const GLfloat* V) { WriteUniform(L, N, V, 3, 1); }
 GLF(void) glUniform4fv(GLint L, GLsizei N, const GLfloat* V) { WriteUniform(L, N, V, 4, 1); }
+GLF(void) glUniform1fv(GLint L, GLsizei N, const GLfloat* V) { WriteUniform(L, N, V, 1, 1); }
 GLF(void) glUniformMatrix3fv(GLint L, GLsizei N, GLboolean, const GLfloat* V) { WriteUniform(L, N, V, 3, 3); }
 GLF(void) glUniformMatrix4fv(GLint L, GLsizei N, GLboolean, const GLfloat* V) { WriteUniform(L, N, V, 4, 4); }
 
@@ -1862,3 +1928,56 @@ GLF(void) glDeleteSync(GLsync) {}
 static void* GWindow;
 extern "C" void glesvk_SetWindow(void* Window) { GWindow = Window; }
 extern "C" void* glesvk_GetWindow(void) { return GWindow; }
+
+// ---- the older GL ES 2.0 style: front face, glTexImage2D and friends --------------------------------------
+
+GLF(void) glFrontFace(GLenum Mode) { S.FrontFace = Mode; }
+GLF(void) glDetachShader(GLuint, GLuint) {}
+GLF(void) glUniform3f(GLint L, GLfloat X, GLfloat Y, GLfloat Z) { GLfloat V[3] = {X, Y, Z}; WriteUniform(L, 1, V, 3, 1); }
+GLF(void) glVertexAttrib1f(GLuint I, GLfloat X) { glVertexAttrib4f(I, X, 0.f, 0.f, 1.f); }
+GLF(void) glGetShaderPrecisionFormat(GLenum, GLenum, GLint* Range, GLint* Precision)
+{
+	if( Range ) Range[0] = Range[1] = 127;
+	if( Precision ) *Precision = 23;
+}
+// Everything is stored as RGBA8 (or BGRA8). Level 0 creates the texture with a full mip chain; sampling is limited to the
+// levels that were uploaded.
+GLF(void) glTexImage2D(GLenum Target, GLint Level, GLint, GLsizei W, GLsizei H, GLint, GLenum Format, GLenum Type, const void* Data)
+{
+	ProfScope Prof(ProfTex);
+	Texture* T = CurTexture(Target);
+	if( !T || Target != GL_TEXTURE_2D || W <= 0 || H <= 0 ) return;
+	const bool Bgra = Format == 0x80E1;	// GL_BGRA_EXT
+	const int Comps = (Format == GL_RGBA || Bgra) ? 4 : Format == GL_RGB ? 3 : Format == GL_LUMINANCE_ALPHA ? 2 : (Format == GL_LUMINANCE || Format == GL_ALPHA) ? 1 : 0;
+	if( !Comps || Type != GL_UNSIGNED_BYTE ) { Logf("glTexImage2D: unsupported format 0x%x type 0x%x", Format, Type); LastError = GL_INVALID_ENUM; return; }
+	const VkFormat F = Bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+	if( Level == 0 && (!T->Has || T->Img.Width != W || T->Img.Height != H || T->Img.Format != F) )
+	{
+		int Levels = 1;
+		while( (std::max(W, H) >> Levels) > 0 ) Levels++;
+		if( T->Has ) DestroyImage(T->Img), T->Img = Image();
+		const VkImageUsageFlags U = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		if( !CreateImage(T->Img, F, W, H, Levels, 1, false, U) ) { LastError = GL_OUT_OF_MEMORY; T->Has = false; return; }
+		T->Has = true; T->IFormat = GL_RGBA8; T->P.MaxLevel = 0.f;
+	}
+	if( !T->Has || Level >= T->Img.Levels ) return;
+	if( Level > T->P.MaxLevel ) T->P.MaxLevel = (float)Level;
+	if( !Data ) { std::vector<uint8_t> Zero((size_t)W * H * 4, 0); UploadImageData(T->Img, 0, Level, 0, 0, W, H, Zero.data(), Zero.size()); return; }
+	const size_t Row = ((size_t)W * Comps + S.UnpackAlign - 1) / S.UnpackAlign * S.UnpackAlign;
+	if( Comps == 4 && Row == (size_t)W * 4 ) { UploadImageData(T->Img, 0, Level, 0, 0, W, H, Data, (size_t)W * H * 4); return; }
+	std::vector<uint8_t> Out((size_t)W * H * 4);
+	for( int y = 0; y < H; y++ )
+	{
+		const uint8_t* In = (const uint8_t*)Data + (size_t)y * Row;
+		uint8_t* O = &Out[(size_t)y * W * 4];
+		for( int x = 0; x < W; x++, In += Comps, O += 4 )
+		{
+			if( Comps == 4 ) { O[0] = In[0]; O[1] = In[1]; O[2] = In[2]; O[3] = In[3]; }
+			else if( Comps == 3 ) { O[0] = In[0]; O[1] = In[1]; O[2] = In[2]; O[3] = 255; }
+			else if( Comps == 2 ) { O[0] = O[1] = O[2] = In[0]; O[3] = In[1]; }
+			else if( Format == GL_ALPHA ) { O[0] = O[1] = O[2] = 0; O[3] = In[0]; }
+			else { O[0] = O[1] = O[2] = In[0]; O[3] = 255; }
+		}
+	}
+	UploadImageData(T->Img, 0, Level, 0, 0, W, H, Out.data(), Out.size());
+}

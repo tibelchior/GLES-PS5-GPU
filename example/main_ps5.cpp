@@ -1,6 +1,7 @@
 // Console test: the scene, moved with the controller, until Options is held for a second.
 //   left stick   move the cube            right stick  turn and raise the camera
 //   R2 / L2      zoom in / out            Cross        pause the spin        Triangle  reset
+//   L3 + R3      frame-time graph
 // Log: /app0/example.log, or /data/gles-gpu-example.log if the title folder cannot be written.
 #include <GLES3/gl3.h>
 #include <pthread.h>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "frame_graph.h"
 #include "glesvk.h"
 #include "glesvk_ps5.h"
 #include "panel.h"
@@ -29,6 +31,7 @@ void *run(void *) {
         std::fputs("no display\n", stderr);
         return nullptr;
     }
+    frame_graph_init();
     glesvk_SetWindowSize(kW, kH);
     std::fprintf(stderr, "%s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
     if (!scene_init() || !panel_init()) return nullptr;
@@ -69,6 +72,8 @@ void *run(void *) {
         options = pad.buttons & ps5pad::OPTIONS ? options + dt : 0.0f;
         if (pressed & ps5pad::CROSS) spinning = !spinning;
         if (pressed & ps5pad::TRIANGLE) view = View{};
+        constexpr uint32_t sticks = ps5pad::L3 | ps5pad::R3;
+        if ((pad.buttons & sticks) == sticks && (pressed & sticks)) frame_graph_toggle();
         view.x = std::clamp(view.x + pad.left_x * 3.0f * dt, -3.0f, 3.0f);
         view.y = std::clamp(view.y - pad.left_y * 3.0f * dt, -2.0f, 2.0f);
         view.yaw += pad.right_x * 2.0f * dt;

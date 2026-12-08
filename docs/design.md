@@ -30,3 +30,7 @@ glslang is linked into the title.
 `glesvk_SwapBuffers` hands over framebuffer 0 either as pixels (`glesvk_SetPresentCallback`, slow, for tests) or as a
 `VkImage` (`glesvk_SetPresentImageCallback`). On the PS5, `ps5_present.cpp` blits that image to the swapchain, flipped,
 without reading it back.
+
+An overlay (`glesvk_ps5_set_overlay`) is a block of pixels the presenter copies onto the swapchain image after that
+blit, at the display's resolution. It is opaque, and appears once frames are presented from the image (from the second
+frame on).

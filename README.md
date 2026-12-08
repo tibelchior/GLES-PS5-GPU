@@ -2,9 +2,9 @@
 
 A thin layer that lets a program written for OpenGL ES 3.0 draw on the PS5, through Vulkan (Mesa's RADV). It comes
 with a PS5 presenter, a demo scene and notes on what was learned. It came out of porting a 2004 first-person shooter,
-which runs on it at mostly 60 fps at 1440p.
+which runs on it at mostly 60 fps at 1440p, and grew with a 1999 car racer, which holds 60 fps at 2160p.
 
-It is **not a full OpenGL ES driver**: it implements what that one renderer needed, about 100 functions
+It is **not a full OpenGL ES driver**: it implements what those renderers needed, about 115 functions
 ([the list](docs/functions.md)). Desktop OpenGL is not covered. It contains no game code or data.
 
 ![The example scene](docs/example-scene.png)
@@ -16,10 +16,10 @@ It is **not a full OpenGL ES driver**: it implements what that one renderer need
 | `include/glesvk.h` | setup, window size, swapping, presentation; the `gl*` functions come from `<GLES3/gl3.h>` |
 | `src/glesvk_core.cpp`, `src/glesvk_gl.cpp` | the Vulkan device and the GL entry points |
 | `src/glesvk_xlate.cpp` | GLSL ES 3.00 to SPIR-V at run time (glslang) |
-| `include/glesvk_ps5.h`, `src/ps5_present.cpp` | shows the frame on the PS5's display |
+| `include/glesvk_ps5.h`, `src/ps5_present.cpp` | shows the frame on the PS5's display, with an optional overlay on top |
 | `include/ps5_pad.h`, `src/ps5_pad.cpp` | reads the controller (optional) |
 | `include/glesvk_sdl.h` | optional: redirects SDL3's `SDL_GL_*` context calls |
-| `example/` | one scene and a text panel; a desktop self-test and a PS5 title |
+| `example/` | one scene, a text panel and a frame-time graph; a desktop self-test and a PS5 title |
 | `ps5/`, `tools/`, `docker/` | what it takes to link and sign a title |
 | `art/` | the title's icon and background, drawn by `tools/make_art.py` |
 | `docs/` | [how it works](docs/design.md), [functions](docs/functions.md), [PS5 and Vulkan](docs/ps5-vulkan.md), [method and pitfalls](docs/pitfalls.md) |
@@ -41,10 +41,11 @@ The title shows the scene, what the controller reports and the frame rate, and r
 | R2 / L2 | zoom in / out |
 | Cross | pause or resume the spin |
 | Triangle | reset |
+| L3 + R3 | frame-time graph |
 | Hold Options 1 s | close the title cleanly |
 
 ## Using it in your project
-    glesvk_ps5_open(0);                  // first thing: display and device (0 = pick the mode)
+    glesvk_ps5_open(0);                  // first thing: display and device (0 = pick the mode, 2160 = 4K)
     glesvk_SetWindowSize(1920, 1080);    // framebuffer 0
     ... your usual gl* calls ...
     glesvk_SwapBuffers();                // instead of eglSwapBuffers / SDL_GL_SwapWindow
@@ -59,7 +60,8 @@ One context, one thread. Link your objects with the library as a static archive 
 
 ## Status
 - Self-test on lavapipe: passes (pixel checks).
-- PS5: the example title runs on a console, with the controller input and the panel.
+- PS5: the example title ran on a console, with the controller input and the panel. The overlay code runs in the car
+  racer on a console; the example's own L3 + R3 graph has only been built.
 - `./build.sh toolchain` was not run from an empty volume here.
 
 ## License

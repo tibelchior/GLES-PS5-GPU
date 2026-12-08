@@ -30,6 +30,7 @@ namespace {
 
 
 int g_mode_height = 0;
+glesvk_ps5_OverlayFn g_overlay = nullptr;
 
 void say(const char *format, ...) {
     char text[512];
@@ -83,6 +84,9 @@ struct State {
     VkBuffer staging = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory = VK_NULL_HANDLE;
     void *mapped = nullptr;
+    VkBuffer overlay = VK_NULL_HANDLE;
+    VkDeviceMemory overlay_memory = VK_NULL_HANDLE;
+    void *overlay_mapped = nullptr;
     unsigned long frames = 0;
     } g;
 
@@ -396,6 +400,48 @@ bool present(const void *pixels, int w, int h, int pitch) {
     return true;
 }
 
+bool make_overlay_buffer() {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = GLESVK_PS5_OVERLAY_BYTES;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    CHECK(vkCreateBuffer(g.device, &bi, nullptr, &g.overlay));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(g.device, g.overlay, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    if (!memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     mai.memoryTypeIndex))
+        return false;
+    CHECK(vkAllocateMemory(g.device, &mai, nullptr, &g.overlay_memory));
+    CHECK(vkBindBufferMemory(g.device, g.overlay, g.overlay_memory, 0));
+    CHECK(vkMapMemory(g.device, g.overlay_memory, 0, VK_WHOLE_SIZE, 0, &g.overlay_mapped));
+    return true;
+}
+
+// Copies the overlay onto the swapchain image (still a transfer destination). The last frame's fence has been waited
+// for, so the buffer is free to rewrite.
+void draw_overlay(VkImage target) {
+    if (!g_overlay) return;
+    int x = 0, y = 0, w = 0, h = 0;
+    const unsigned *pixels = g_overlay(int(g.extent.width), int(g.extent.height), &x, &y, &w, &h);
+    if (!pixels || size_t(w) * h * 4 > GLESVK_PS5_OVERLAY_BYTES) return;
+    if (!g.overlay_mapped && !make_overlay_buffer()) {
+        g_overlay = nullptr;
+        return;
+    }
+    std::memcpy(g.overlay_mapped, pixels, size_t(w) * h * 4);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {x, y, 0};
+    copy.imageExtent = {uint32_t(w), uint32_t(h), 1};
+    vkCmdCopyBufferToImage(g.cmd, g.overlay, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+}
+
 // The frame as glesvk's image: no readback, the GPU blits it (flipped, GL rows run bottom up) into the swapchain image.
 static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool present_image(VkImage image, int w, int h) {
@@ -441,6 +487,7 @@ bool present_image(VkImage image, int w, int h) {
     blit.dstOffsets[1] = {x0 + int32_t(dw), y0 + int32_t(dh), 1};
     vkCmdBlitImage(g.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                    (dw == w && dh == h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    draw_overlay(target);
     barrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     CHECK(vkEndCommandBuffer(g.cmd));
@@ -481,6 +528,8 @@ int present_gpu(void *image, int width, int height, void *) {
 }
 
 }  // namespace
+
+extern "C" void glesvk_ps5_set_overlay(glesvk_ps5_OverlayFn fn) { g_overlay = fn; }
 
 extern "C" int glesvk_ps5_open(int mode_height) {
     g_mode_height = mode_height;
