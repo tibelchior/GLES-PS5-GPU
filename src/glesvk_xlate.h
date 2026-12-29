@@ -13,7 +13,7 @@
 namespace glesvk
 {
 
-enum class BaseType : uint8_t { Float, Int, UInt, Bool, Sampler2D, SamplerCube };
+enum class BaseType : uint8_t { Float, Int, UInt, Bool, Sampler2D, SamplerCube, Sampler2DArray };
 
 struct UniformInfo
 {
@@ -27,7 +27,7 @@ struct UniformInfo
 	int			Binding = -1;		// samplers: descriptor binding
 	int			FirstLocation = 0;	// GL location, array elements follow consecutively
 	int			Slots() const { return ArraySize ? ArraySize : 1; }
-	bool		IsSampler() const { return Base == BaseType::Sampler2D || Base == BaseType::SamplerCube; }
+	bool		IsSampler() const { return Base == BaseType::Sampler2D || Base == BaseType::SamplerCube || Base == BaseType::Sampler2DArray; }
 };
 
 struct BlockInfo

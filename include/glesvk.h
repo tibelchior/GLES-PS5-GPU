@@ -1,6 +1,6 @@
 // A subset of OpenGL ES 3.0 on Vulkan (see docs/functions.md). The gl* entry points are the usual C ones from
 // <GLES3/gl3.h>; this header is the platform side: setup, the default framebuffer and its presentation.
-// One context, used from one thread. Environment: GLESVK_PIPELINE_CACHE=<file>, GLESVK_STATS=1, GLESVK_LOG=1.
+// One command queue; see glesvk_GetProcAddress for more than one thread. Environment: GLESVK_PIPELINE_CACHE=<file>, GLESVK_STATS=1, GLESVK_LOG=1.
 #pragma once
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +33,15 @@ void* glesvk_GetWindow(void);
 
 // What SDL_GL_ExtensionSupported and SDL_GL_GetProcAddress would have answered.
 int   glesvk_ExtensionSupported(const char* Name);
+
+// Every gl* function of the library by name (for GLAD and other loaders), or null. The functions returned here
+// may be called from several threads: one lock covers them all, and each thread has its own GL state, as if it
+// had its own context. The gl* symbols you link against directly take no lock and share one state, so a program
+// that draws from more than one thread must make every GL call through these pointers, and swap and resize
+// through the two functions below.
 void* glesvk_GetProcAddress(const char* Name);
+void  glesvk_LockedSwapBuffers(void);
+void  glesvk_LockedSetWindowSize(int Width, int Height);
 
 #ifdef __cplusplus
 }

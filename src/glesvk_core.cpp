@@ -384,7 +384,7 @@ bool CreateImage(Image& I, VkFormat Format, int Width, int Height, int Levels, i
 	VKC(vkBindImageMemory(D.Dev, I.Img, D.ImgHeap.Blocks[I.Mem.Block].Mem, I.Mem.Offset));
 	VkImageViewCreateInfo VI{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 	VI.image = I.Img;
-	VI.viewType = Cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+	VI.viewType = Cube ? VK_IMAGE_VIEW_TYPE_CUBE : I.Array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 	VI.format = Format;
 	VI.subresourceRange.aspectMask = I.Depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 	VI.subresourceRange.levelCount = Levels;

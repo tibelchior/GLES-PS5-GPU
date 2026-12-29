@@ -62,6 +62,7 @@ struct Image
 	VkFormat		Format = VK_FORMAT_UNDEFINED;
 	int				Width = 0, Height = 0, Levels = 1, Layers = 1;
 	bool			Cube = false, Depth = false, Color = true;
+	bool			Array = false;		// set before CreateImage: the sampled view is a 2D array
 	VkImageLayout	Layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VkImageView		Sampled = VK_NULL_HANDLE;	// all levels and layers
 	VkImageView		Attach = VK_NULL_HANDLE;	// level 0, layer 0

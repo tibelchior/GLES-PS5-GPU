@@ -4,7 +4,7 @@ A thin layer that lets a program written for OpenGL ES 3.0 draw on the PS5, thro
 with a PS5 presenter, a demo scene and notes on what was learned. It came out of porting a 2004 first-person shooter,
 which runs on it at mostly 60 fps at 1440p, and grew with a 1999 car racer, which holds 60 fps at 2160p.
 
-It is **not a full OpenGL ES driver**: it implements what those renderers needed, about 115 functions
+It is **not a full OpenGL ES driver**: it implements what those renderers needed, about 128 functions
 ([the list](docs/functions.md)). Desktop OpenGL is not covered. It contains no game code or data.
 
 ![The example scene](docs/example-scene.png)
@@ -50,7 +50,8 @@ The title shows the scene, what the controller reports and the frame rate, and r
     ... your usual gl* calls ...
     glesvk_SwapBuffers();                // instead of eglSwapBuffers / SDL_GL_SwapWindow
 
-One context, one thread. Link your objects with the library as a static archive (see `tools/container/example.sh`).
+Linked `gl*` calls are for one thread; `glesvk_GetProcAddress` hands out locked ones for programs that draw from
+several (see `include/glesvk.h`). Link your objects with the library as a static archive (see `tools/container/example.sh`).
 
 | Environment variable | Effect |
 |---|---|
@@ -62,6 +63,8 @@ One context, one thread. Link your objects with the library as a static archive 
 - Self-test on lavapipe: passes (pixel checks).
 - PS5: the example title ran on a console, with the controller input and the panel. The overlay code runs in the car
   racer on a console; the example's own L3 + R3 graph has only been built.
+- Texture arrays and the locked loader functions come from a port of a 1997 platformer, which runs on a console with
+  them. This merged copy passes the self-test and links; it has not been run on a console.
 - `./build.sh toolchain` was not run from an empty volume here.
 
 ## License

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "glesvk.h"
@@ -24,6 +25,71 @@ int failures = 0;
 void expect(const char *what, bool ok) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     failures += !ok;
+}
+
+// A full-screen triangle sampling layer 1 of a two-layer texture array.
+GLuint array_program() {
+    const char *vs = "#version 300 es\nlayout(location = 3) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    const char *fs = "#version 300 es\nprecision highp float;\nprecision highp sampler2DArray;\nuniform sampler2DArray t;\n"
+                     "out vec4 c;\nvoid main() { c = texture(t, vec3(0.5, 0.5, 1.0)); }\n";
+    const GLuint program = glCreateProgram();
+    for (auto stage : {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}) {
+        const GLuint shader = glCreateShader(stage);
+        glShaderSource(shader, 1, stage == GL_VERTEX_SHADER ? &vs : &fs, nullptr);
+        glCompileShader(shader);
+        glAttachShader(program, shader);
+    }
+    glLinkProgram(program);
+    return program;
+}
+
+void array_and_thread_test() {
+    const GLuint program = array_program();
+    GLuint vao, buffer, texture;
+    const float corners[] = {-1, -1, 3, -1, -1, 3};
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(3);
+    const uint8_t layers[] = {255, 0, 0, 255, 0, 255, 0, 255};   // red, green
+    glActiveTexture(GL_TEXTURE0);
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 1, 1, 2);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, layers);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, kW, kH);
+    glUseProgram(program);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    uint8_t p[4] = {};
+    glReadPixels(kW / 2, kH / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    expect("layer 1 of a texture array is sampled", p[0] == 0 && p[1] == 255);
+    uint16_t packed = 0;
+    glReadPixels(kW / 2, kH / 2, 1, 1, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, &packed);
+    expect("pixels read back as 565", packed == 0x07E0);
+
+    auto draw = reinterpret_cast<decltype(&glDrawArrays)>(glesvk_GetProcAddress("glDrawArrays"));
+    auto use = reinterpret_cast<decltype(&glUseProgram)>(glesvk_GetProcAddress("glUseProgram"));
+    auto read = reinterpret_cast<decltype(&glReadPixels)>(glesvk_GetProcAddress("glReadPixels"));
+    auto clear = reinterpret_cast<decltype(&glClear)>(glesvk_GetProcAddress("glClear"));
+    expect("the loader finds the functions", draw && use && read && clear);
+    if (!draw || !use || !read || !clear) return;
+    draw(GL_TRIANGLES, 0, 3);   // this thread takes its context
+    std::thread([&] { use(0); }).join();
+    clear(GL_COLOR_BUFFER_BIT);   // so that only the next draw can make the pixel green
+    draw(GL_TRIANGLES, 0, 3);
+    p[1] = 0;
+    read(kW / 2, kH / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    expect("another thread's state does not replace this one's", p[1] == 255);
 }
 }  // namespace
 
@@ -73,6 +139,8 @@ int main() {
         for (size_t i = 0; i < frame.size(); i += 4) std::fwrite(&frame[i], 1, 3, f);
         std::fclose(f);
     }
+    array_and_thread_test();
+    expect("no GL error from the added calls", glGetError() == GL_NO_ERROR);
     std::printf("%s\n", failures ? "self-test FAILED" : "self-test passed");
     return failures != 0;
 }

@@ -109,7 +109,7 @@ bool ParseType(const std::string& N, TypeDesc& D)
 		{"int", {BaseType::Int, 1, 1}}, {"ivec2", {BaseType::Int, 2, 1}}, {"ivec3", {BaseType::Int, 3, 1}}, {"ivec4", {BaseType::Int, 4, 1}},
 		{"uint", {BaseType::UInt, 1, 1}}, {"uvec2", {BaseType::UInt, 2, 1}}, {"uvec3", {BaseType::UInt, 3, 1}}, {"uvec4", {BaseType::UInt, 4, 1}},
 		{"bool", {BaseType::Bool, 1, 1}}, {"mat2", {BaseType::Float, 2, 2}}, {"mat3", {BaseType::Float, 3, 3}}, {"mat4", {BaseType::Float, 4, 4}},
-		{"sampler2D", {BaseType::Sampler2D, 1, 1}}, {"samplerCube", {BaseType::SamplerCube, 1, 1}},
+		{"sampler2D", {BaseType::Sampler2D, 1, 1}}, {"samplerCube", {BaseType::SamplerCube, 1, 1}}, {"sampler2DArray", {BaseType::Sampler2DArray, 1, 1}},
 	};
 	for( auto& E : Table )
 		if( N == E.Name ) { D = E.D; return true; }
@@ -215,6 +215,7 @@ struct Decl
 	TypeDesc	T{BaseType::Float, 1, 1};
 	int			ArraySize = 0;
 	bool		HasLayout = false;
+	int			Location = -1;	// layout(location = N)
 };
 
 struct StageInfo
@@ -274,6 +275,7 @@ bool ParseStage(bool Vertex, const std::string& Pre, StageInfo& SI, std::string&
 		// Qualifiers up to the storage keyword.
 		size_t P = 0;
 		bool Layout = false;
+		int Location = -1;
 		std::string Interp;
 		int Storage = 0;	// 1 uniform, 2 in, 3 out
 		if( T[0] == "struct" || T[0] == "const" || T[0] == "precision" )
@@ -286,10 +288,10 @@ bool ParseStage(bool Vertex, const std::string& Pre, StageInfo& SI, std::string&
 				Layout = true;
 				int Depth = 0;
 				P++;	// the keyword, then its parenthesis
-				do { if( T[P] == "(" ) Depth++; else if( T[P] == ")" ) Depth--; P++; } while( P < T.size() && Depth > 0 );
+				do { if( T[P] == "location" && P + 2 < T.size() && T[P + 1] == "=" ) Location = atoi(T[P + 2].c_str()); if( T[P] == "(" ) Depth++; else if( T[P] == ")" ) Depth--; P++; } while( P < T.size() && Depth > 0 );
 				continue;
 			}
-			if( W == "centroid" || W == "flat" || W == "smooth" || W == "invariant" ) { Interp += (Interp.empty() ? "" : " ") + W; P++; continue; }
+			if( W == "centroid" || W == "flat" || W == "smooth" || W == "invariant" || W == "noperspective" ) { Interp += (Interp.empty() ? "" : " ") + W; P++; continue; }
 			if( W == "uniform" ) Storage = 1;
 			else if( W == "in" ) Storage = 2;
 			else if( W == "out" ) Storage = 3;
@@ -316,9 +318,9 @@ bool ParseStage(bool Vertex, const std::string& Pre, StageInfo& SI, std::string&
 		std::vector<Decl> Ds;
 		if( !ParseDeclarators(T, P + 1, TD, TypeName, Interp, Ds, Err) )
 			return false;
-		for( Decl& D : Ds ) D.HasLayout = Layout;
+		for( Decl& D : Ds ) { D.HasLayout = Layout; D.Location = Location; }
 		SI.Decls[n] = Ds;
-		SI.Kinds[n] = Storage == 1 ? (TD.Base == BaseType::Sampler2D || TD.Base == BaseType::SamplerCube ? StageInfo::SamplerUniform : StageInfo::LooseUniform)
+		SI.Kinds[n] = Storage == 1 ? (TD.Base == BaseType::Sampler2D || TD.Base == BaseType::SamplerCube || TD.Base == BaseType::Sampler2DArray ? StageInfo::SamplerUniform : StageInfo::LooseUniform)
 			: Storage == 2 ? StageInfo::In : StageInfo::Out;
 	}
 	return true;
@@ -554,8 +556,8 @@ bool EmitStage(const StageInfo& SI, ProgramBuild& B, const std::map<std::string,
 				if( SI.Vertex && SI.Kinds[n] == StageInfo::In )
 				{
 					auto It = Attribs.find(D.Name);
-					Loc = It != Attribs.end() ? It->second : NextAttrib;
-					if( It == Attribs.end() ) NextAttrib += LocationSlots(D.T, D.ArraySize);
+					Loc = D.Location >= 0 ? D.Location : It != Attribs.end() ? It->second : NextAttrib;
+					if( D.Location < 0 && It == Attribs.end() ) NextAttrib += LocationSlots(D.T, D.ArraySize);
 				}
 				else if( !SI.Vertex && SI.Kinds[n] == StageInfo::Out )
 				{
@@ -667,8 +669,9 @@ bool TranslateProgram(const std::string& VS, const std::string& FS, const std::m
 			for( const Decl& D : V.Decls[n] )
 			{
 				auto It = Attribs.find(D.Name);
-				if( It != Attribs.end() )
-					for( int k = 0; k < LocationSlots(D.T, D.ArraySize); k++ ) Out.AttribLocations.push_back(It->second + k);
+				int At = D.Location >= 0 ? D.Location : It != Attribs.end() ? It->second : -1;
+				if( At >= 0 )
+					for( int k = 0; k < LocationSlots(D.T, D.ArraySize); k++ ) Out.AttribLocations.push_back(At + k);
 			}
 	bool Ok = Compile(true, VSOut, Out.Vertex, Out.Log);
 	Ok = Compile(false, FSOut, Out.Fragment, Out.Log) && Ok;

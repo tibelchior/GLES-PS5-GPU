@@ -12,6 +12,7 @@ extern "C" double glesvk_WaitMs[3];
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <mutex>
 
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
@@ -71,7 +72,7 @@ struct Renderbuffer
 
 struct SamplerObj { SamplerParams P; };
 
-struct Attachment { int Kind = 0; GLuint Id = 0; };	// 1 texture, 2 renderbuffer
+struct Attachment { int Kind = 0; GLuint Id = 0; int Layer = 0; };	// 1 texture, 2 renderbuffer
 
 struct Framebuffer
 {
@@ -86,7 +87,7 @@ struct VAttrib
 	GLuint		Buf = 0;
 	GLint		Size = 4;
 	GLenum		Type = GL_FLOAT;
-	bool		Norm = false;
+	bool		Norm = false, Integer = false;
 	GLsizei		Stride = 0;
 	uintptr_t	Offset = 0;
 	GLuint		Divisor = 0;
@@ -147,7 +148,9 @@ struct GLState
 {
 	GLuint		ArrayBuf = 0, UniformBuf = 0, Program = 0, VAO = 0, DrawFB = 0, ReadFB = 0, RB = 0;
 	int			Unit = 0;
-	GLuint		Tex2D[32] = {}, TexCube[32] = {}, Samp[32] = {};
+	GLuint		Tex2D[32] = {}, TexCube[32] = {}, TexArr[32] = {}, Samp[32] = {};
+	GLuint		PackBuf = 0;
+	GLint		PackAlign = 4, PackRowLength = 0;
 	UboBinding	Ubo[16];
 	bool		Blend = false, Cull = false, DepthTest = false, Scissor = false, PolyOffset = false;
 	GLenum		SrcRGB = GL_ONE, DstRGB = GL_ZERO, SrcA = GL_ONE, DstA = GL_ZERO;
@@ -183,7 +186,7 @@ void*			PresentImageUser = nullptr;
 void*				PresentUser = nullptr;
 GLenum				LastError = GL_NO_ERROR;
 
-Image				DummyImage2D, DummyImageCube;
+Image				DummyImage2D, DummyImageCube, DummyImageArray;
 
 // ---- passes and pipelines --------------------------------------------------------------------------------
 
@@ -191,6 +194,7 @@ struct Targets
 {
 	Image*	Color[4] = {};
 	int		NumColor = 0;
+	int		ColorLayer[4] = {};
 	Image*	Depth = nullptr;
 	int		W = 0, H = 0;
 	bool	Valid = false;
@@ -367,6 +371,7 @@ Targets CurrentTargets(GLuint FbId)
 	{
 		Image* I = ImageOfAttachment(F->Color[i]);
 		if( !I ) break;
+		T.ColorLayer[T.NumColor] = F->Color[i].Layer;
 		T.Color[T.NumColor++] = I;
 	}
 	T.Depth = ImageOfAttachment(F->Depth);
@@ -449,13 +454,14 @@ VkFormat FormatOf(GLenum F)
 	{
 	case GL_RGBA8: case GL_RGB8: case GL_RGB565: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA: case GL_RGB: return VK_FORMAT_R8G8B8A8_UNORM;
 	case GL_RG8:		return VK_FORMAT_R8G8_UNORM;
+	case GL_R8:			return VK_FORMAT_R8_UNORM;
 	case GL_R16F:		return VK_FORMAT_R16_SFLOAT;
 	case GL_R32F:		return VK_FORMAT_R32_SFLOAT;
 	case GL_RGBA16F:	return VK_FORMAT_R16G16B16A16_SFLOAT;
 	case GL_RGBA32F:	return VK_FORMAT_R32G32B32A32_SFLOAT;
 	case GL_R11F_G11F_B10F:	return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 	case GL_RGB10_A2:	return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-	case GL_DEPTH24_STENCIL8: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32F: return VK_FORMAT_D32_SFLOAT;
+	case GL_DEPTH32F_STENCIL8: case GL_DEPTH24_STENCIL8: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32F: return VK_FORMAT_D32_SFLOAT;
 	case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 	case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return VK_FORMAT_BC2_UNORM_BLOCK;
 	case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return VK_FORMAT_BC3_UNORM_BLOCK;
@@ -553,6 +559,13 @@ bool TopologyOf(GLenum Mode, VkPrimitiveTopology& T)
 
 bool AttribFormat(const VAttrib& A, VkFormat& F)
 {
+	if( A.Integer && (A.Type == GL_UNSIGNED_INT || A.Type == GL_INT) )
+	{
+		static const VkFormat U[4] = {VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT};
+		static const VkFormat I[4] = {VK_FORMAT_R32_SINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32A32_SINT};
+		F = (A.Type == GL_INT ? I : U)[A.Size - 1];
+		return true;
+	}
 	if( A.Type == GL_FLOAT )
 	{
 		static const VkFormat Fl[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
@@ -574,6 +587,7 @@ bool AttribFormat(const VAttrib& A, VkFormat& F)
 
 uint32_t AttribBytes(const VAttrib& A)
 {
+	if( A.Integer ) return 4 * A.Size;
 	return A.Size * (A.Type == GL_FLOAT ? 4 : (A.Type == GL_SHORT || A.Type == GL_UNSIGNED_SHORT) ? 2 : 1);
 }
 
@@ -615,13 +629,13 @@ void PrepareSampled(Image* I, const Targets& T)
 Image* SampledImage(const UniformInfo& U, int Unit, VkSampler& Sm)
 {
 	Texture* Tx = nullptr;
-	GLuint Id = U.Base == BaseType::SamplerCube ? S.TexCube[Unit] : S.Tex2D[Unit];
+	GLuint Id = U.Base == BaseType::SamplerCube ? S.TexCube[Unit] : U.Base == BaseType::Sampler2DArray ? S.TexArr[Unit] : S.Tex2D[Unit];
 	if( Id ) Tx = Textures.Get(Id);
 	SamplerParams SP = Tx ? Tx->P : SamplerParams();
 	if( S.Samp[Unit] ) { SamplerObj* O = Samplers.Get(S.Samp[Unit]); if( O ) { float M = SP.MaxLevel; SP = O->P; SP.MaxLevel = M; } }
 	Sm = GetSampler(SP);
 	if( Tx && Tx->Has ) return &Tx->Img;
-	return U.Base == BaseType::SamplerCube ? &DummyImageCube : &DummyImage2D;
+	return U.Base == BaseType::SamplerCube ? &DummyImageCube : U.Base == BaseType::Sampler2DArray ? &DummyImageArray : &DummyImage2D;
 }
 
 void UploadImageData(Image& I, int Layer, int Level, int X, int Y, int W, int H, const void* Data, size_t Bytes);
@@ -633,6 +647,9 @@ void EnsureDummyImages()
 	VkImageUsageFlags U = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	if( !CreateImage(DummyImage2D, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1, false, U) ) Fatal("dummy image", 0);
 	if( !CreateImage(DummyImageCube, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 6, true, U) ) Fatal("dummy cube", 0);
+	DummyImageArray.Array = true;
+	if( !CreateImage(DummyImageArray, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1, false, U) ) Fatal("dummy array", 0);
+	UploadImageData(DummyImageArray, 0, 0, 0, 0, 1, 1, White, 4);
 	UploadImageData(DummyImage2D, 0, 0, 0, 0, 1, 1, White, 4);
 	for( int f = 0; f < 6; f++ ) UploadImageData(DummyImageCube, f, 0, 0, 0, 1, 1, White, 4);
 }
@@ -1073,7 +1090,7 @@ void NewBufferStore(Buffer& B, VkDeviceSize Size, bool CopyOld)
 
 Buffer* BoundBuffer(GLenum Target)
 {
-	GLuint Id = Target == GL_ARRAY_BUFFER ? S.ArrayBuf : Target == GL_ELEMENT_ARRAY_BUFFER ? ElementBuffer() : Target == GL_UNIFORM_BUFFER ? S.UniformBuf : 0;
+	GLuint Id = Target == GL_ARRAY_BUFFER ? S.ArrayBuf : Target == GL_ELEMENT_ARRAY_BUFFER ? ElementBuffer() : Target == GL_UNIFORM_BUFFER ? S.UniformBuf : Target == GL_PIXEL_PACK_BUFFER ? S.PackBuf : 0;
 	return Buffers.Get(Id);
 }
 
@@ -1198,18 +1215,6 @@ int glesvk_ExtensionSupported(const char* Name)
 	return 0;
 }
 
-void* glesvk_GetProcAddress(const char* Name)
-{
-	struct E { const char* N; void* F; };
-	static const E Table[] = {
-		{"glDrawElementsBaseVertexOES", (void*)&glDrawElementsBaseVertexOES},
-		{"glDrawElementsBaseVertexEXT", (void*)&glDrawElementsBaseVertexOES},
-		{"glMaxShaderCompilerThreadsKHR", (void*)&glMaxShaderCompilerThreadsKHR},
-	};
-	for( const E& X : Table ) if( !strcmp(X.N, Name) ) return X.F;
-	return nullptr;
-}
-
 // =========================================================================================================
 // GL entry points
 // =========================================================================================================
@@ -1252,6 +1257,7 @@ GLF(void) glGetIntegerv(GLenum Name, GLint* V)
 	switch( Name )
 	{
 	case GL_MAX_TEXTURE_SIZE: *V = (GLint)D.Props.limits.maxImageDimension2D; break;
+	case GL_MAX_ARRAY_TEXTURE_LAYERS: *V = (GLint)D.Props.limits.maxImageArrayLayers; break;
 	case GL_MAX_SAMPLES: *V = 0; break;	// no multisampling yet
 	case GL_NUM_PROGRAM_BINARY_FORMATS: *V = 0; break;
 	case GL_MAJOR_VERSION: *V = 3; break;
@@ -1273,7 +1279,11 @@ GLF(void) glGetFloatv(GLenum Name, GLfloat* V)
 	else *V = 0.f;
 }
 
-GLF(void) glPixelStorei(GLenum Name, GLint V) { if( Name == GL_UNPACK_ALIGNMENT ) S.UnpackAlign = V; }
+GLF(void) glPixelStorei(GLenum Name, GLint V) {
+	if( Name == GL_UNPACK_ALIGNMENT ) S.UnpackAlign = V;
+	else if( Name == GL_PACK_ALIGNMENT ) S.PackAlign = V;
+	else if( Name == GL_PACK_ROW_LENGTH ) S.PackRowLength = V;
+}
 
 // ---- enables and fixed state ---------------------------------------------------------------------------
 
@@ -1378,6 +1388,7 @@ GLF(void) glDeleteBuffers(GLsizei N, const GLuint* Ids)
 		if( A.Valid() ) Retire([A]() { D.BufHeap.Release(A); });
 		if( S.ArrayBuf == Ids[i] ) S.ArrayBuf = 0;
 		if( S.UniformBuf == Ids[i] ) S.UniformBuf = 0;
+		if( S.PackBuf == Ids[i] ) S.PackBuf = 0;
 		if( DefaultVAO.Elem == Ids[i] ) DefaultVAO.Elem = 0;
 		for( GLuint v = 1; v < VAOs.V.size(); v++ ) if( VAOs.V[v] && VAOs.V[v]->Elem == Ids[i] ) VAOs.V[v]->Elem = 0;
 		Buffers.Del(Ids[i]);
@@ -1389,6 +1400,7 @@ GLF(void) glBindBuffer(GLenum Target, GLuint Id)
 	if( Target == GL_ARRAY_BUFFER ) S.ArrayBuf = Id;
 	else if( Target == GL_ELEMENT_ARRAY_BUFFER ) CurVAO().Elem = Id;
 	else if( Target == GL_UNIFORM_BUFFER ) S.UniformBuf = Id;
+	else if( Target == GL_PIXEL_PACK_BUFFER ) S.PackBuf = Id;
 }
 GLF(void) glBindBufferBase(GLenum Target, GLuint Index, GLuint Id)
 {
@@ -1435,7 +1447,7 @@ GLF(void) glVertexAttribPointer(GLuint I, GLint Size, GLenum Type, GLboolean Nor
 {
 	if( I >= 16 ) return;
 	VAttrib& A = CurVAO().A[I];
-	A.Buf = S.ArrayBuf; A.Size = Size; A.Type = Type; A.Norm = Norm != 0; A.Stride = Stride; A.Offset = (uintptr_t)Ptr;
+	A.Integer = false; A.Buf = S.ArrayBuf; A.Size = Size; A.Type = Type; A.Norm = Norm != 0; A.Stride = Stride; A.Offset = (uintptr_t)Ptr;
 }
 GLF(void) glVertexAttribDivisor(GLuint I, GLuint Div) { if( I < 16 ) CurVAO().A[I].Divisor = Div; }
 
@@ -1449,7 +1461,7 @@ GLF(void) glDeleteTextures(GLsizei N, const GLuint* Ids)
 		Texture* T = Textures.Get(Ids[i]);
 		if( !T ) continue;
 		DestroyImage(T->Img);
-		for( int u = 0; u < 32; u++ ) { if( S.Tex2D[u] == Ids[i] ) S.Tex2D[u] = 0; if( S.TexCube[u] == Ids[i] ) S.TexCube[u] = 0; }
+		for( int u = 0; u < 32; u++ ) { if( S.Tex2D[u] == Ids[i] ) S.Tex2D[u] = 0; if( S.TexArr[u] == Ids[i] ) S.TexArr[u] = 0; if( S.TexCube[u] == Ids[i] ) S.TexCube[u] = 0; }
 		for( GLuint F = 1; F < Framebuffers.V.size(); F++ )
 			if( Framebuffer* Fb = Framebuffers.Get(F) )
 			{
@@ -1470,11 +1482,12 @@ GLF(void) glBindTexture(GLenum Target, GLuint Id)
 	}
 	if( Target == GL_TEXTURE_2D ) S.Tex2D[S.Unit] = Id;
 	else if( Target == GL_TEXTURE_CUBE_MAP ) S.TexCube[S.Unit] = Id;
+	else if( Target == GL_TEXTURE_2D_ARRAY ) S.TexArr[S.Unit] = Id;
 }
 
 static Texture* CurTexture(GLenum Target)
 {
-	return Textures.Get(Target == GL_TEXTURE_CUBE_MAP ? S.TexCube[S.Unit] : S.Tex2D[S.Unit]);
+	return Textures.Get(Target == GL_TEXTURE_CUBE_MAP ? S.TexCube[S.Unit] : Target == GL_TEXTURE_2D_ARRAY ? S.TexArr[S.Unit] : S.Tex2D[S.Unit]);
 }
 
 static void ApplyParam(SamplerParams& P, GLenum Name, GLfloat V)
@@ -1620,7 +1633,7 @@ GLF(void) glFramebufferTexture2D(GLenum Target, GLenum Att, GLenum, GLuint Tex, 
 {
 	Framebuffer* F = TargetFB(Target);
 	Attachment* A = F ? SlotOf(F, Att) : nullptr;
-	if( A ) { A->Kind = Tex ? 1 : 0; A->Id = Tex; }
+	if( A ) { A->Kind = Tex ? 1 : 0; A->Id = Tex; A->Layer = 0; }
 }
 GLF(void) glFramebufferRenderbuffer(GLenum Target, GLenum Att, GLenum, GLuint RB)
 {
@@ -1688,7 +1701,8 @@ GLF(void) glBlitFramebuffer(GLint SX0, GLint SY0, GLint SX1, GLint SY1, GLint DX
 		Transition(*SI, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		Transition(*DI, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		VkImageBlit B{};
-		B.srcSubresource = B.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		B.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)Src.ColorLayer[SrcIdx], 1};
+		B.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)Dst.ColorLayer[0], 1};
 		B.srcOffsets[0] = {SX0, SY0, 0}; B.srcOffsets[1] = {SX1, SY1, 1};
 		B.dstOffsets[0] = {DX0, DY0, 0}; B.dstOffsets[1] = {DX1, DY1, 1};
 		vkCmdBlitImage(D.Cb(), SI->Img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, DI->Img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &B, Filter == GL_LINEAR ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
@@ -1706,27 +1720,55 @@ GLF(void) glBlitFramebuffer(GLint SX0, GLint SY0, GLint SX1, GLint SY1, GLint DX
 
 GLF(void) glReadPixels(GLint X, GLint Y, GLsizei W, GLsizei H, GLenum Format, GLenum Type, void* Out)
 {
-	if( Format != GL_RGBA || Type != GL_UNSIGNED_BYTE ) { LastError = GL_INVALID_ENUM; return; }
+	const bool Depth = Format == GL_DEPTH_COMPONENT && Type == GL_FLOAT;
+	const bool Rgb565 = Format == GL_RGB && Type == GL_UNSIGNED_SHORT_5_6_5;
+	if( !Depth && !Rgb565 && (Format != GL_RGBA || Type != GL_UNSIGNED_BYTE) ) { LastError = GL_INVALID_ENUM; return; }
 	Targets T = CurrentTargets(S.ReadFB);
 	Framebuffer* RF = S.ReadFB ? Framebuffers.Get(S.ReadFB) : nullptr;
 	int Idx = RF ? (int)(RF->ReadBuf - GL_COLOR_ATTACHMENT0) : 0;
-	if( !T.Valid || Idx < 0 || Idx >= T.NumColor ) return;
-	Image* I = T.Color[Idx];
-	if( I->Format != VK_FORMAT_R8G8B8A8_UNORM ) { LastError = GL_INVALID_OPERATION; return; }
+	if( !T.Valid || W <= 0 || H <= 0 ) return;
+	Image* I = Depth ? T.Depth : (Idx >= 0 && Idx < T.NumColor ? T.Color[Idx] : nullptr);
+	if( !I || (!Depth && I->Format != VK_FORMAT_R8G8B8A8_UNORM) ) { LastError = GL_INVALID_OPERATION; return; }
+	uint8_t* Dst = (uint8_t*)Out;
+	if( S.PackBuf )
+	{
+		Buffer* PB = Buffers.Get(S.PackBuf);
+		if( !PB || !PB->A.Valid() ) return;
+		Dst = D.BufHeap.Ptr(PB->A) + (uintptr_t)Out;
+	}
+	// Only the part inside the image is copied.
+	const int X0 = std::max(X, 0), Y0 = std::max(Y, 0), X1 = std::min(X + W, I->Width), Y1 = std::min(Y + H, I->Height);
+	if( X1 <= X0 || Y1 <= Y0 ) return;
+	const int CW = X1 - X0, CH = Y1 - Y0;
 	EndPass();
 	VkImageLayout Old = I->Layout;
 	VkBuffer B; VkDeviceSize O;
-	uint8_t* Mem = RingAlloc((size_t)W * H * 4, 16, B, O);
+	uint8_t* Mem = RingAlloc((size_t)CW * CH * 4, 16, B, O);
 	Transition(*I, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	VkBufferImageCopy R{};
 	R.bufferOffset = O;
-	R.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-	R.imageOffset = {X, Y, 0};
-	R.imageExtent = {(uint32_t)W, (uint32_t)H, 1};
+	R.imageSubresource = {Depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, Depth ? 0u : (uint32_t)T.ColorLayer[Idx], 1};
+	R.imageOffset = {X0, Y0, 0};
+	R.imageExtent = {(uint32_t)CW, (uint32_t)CH, 1};
 	vkCmdCopyImageToBuffer(D.Cb(), I->Img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, B, 1, &R);
-	Transition(*I, Old == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : Old);
+	if( Old != VK_IMAGE_LAYOUT_UNDEFINED ) Transition(*I, Old);
 	Flush(true);
-	memcpy(Out, Mem, (size_t)W * H * 4);
+	const size_t Px = Rgb565 ? 2 : 4;
+	const size_t RowPx = S.PackRowLength > 0 ? (size_t)S.PackRowLength : (size_t)W;
+	const size_t Row = (RowPx * Px + S.PackAlign - 1) / S.PackAlign * S.PackAlign;
+	for( int y = 0; y < CH; y++ )
+	{
+		const uint8_t* In = Mem + (size_t)y * CW * 4;
+		uint8_t* To = Dst + (size_t)(y + Y0 - Y) * Row + (size_t)(X0 - X) * Px;
+		if( Rgb565 )
+			for( int x = 0; x < CW; x++, In += 4 )
+			{
+				uint16_t V = (uint16_t)((In[0] >> 3) << 11 | (In[1] >> 2) << 5 | (In[2] >> 3));
+				memcpy(To + x * 2, &V, 2);
+			}
+		else
+			memcpy(To, In, (size_t)CW * 4);
+	}
 }
 
 // ---- shaders and programs ---------------------------------------------------------------------------------
@@ -1947,6 +1989,28 @@ GLF(void) glTexImage2D(GLenum Target, GLint Level, GLint, GLsizei W, GLsizei H, 
 	ProfScope Prof(ProfTex);
 	Texture* T = CurTexture(Target);
 	if( !T || Target != GL_TEXTURE_2D || W <= 0 || H <= 0 ) return;
+	if( (Format == GL_RED && Type == GL_UNSIGNED_BYTE) || (Format == GL_RG && Type == GL_UNSIGNED_BYTE) || Type == GL_HALF_FLOAT )
+	{
+		// kept in its own format: masks and half float targets (level 0 only)
+		const VkFormat F = Type == GL_HALF_FLOAT ? VK_FORMAT_R16G16B16A16_SFLOAT : Format == GL_RG ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UNORM;
+		const size_t Px = Type == GL_HALF_FLOAT ? 8 : Format == GL_RG ? 2 : 1;
+		if( Level ) return;
+		if( !T->Has || T->Img.Width != W || T->Img.Height != H || T->Img.Format != F )
+		{
+			if( T->Has ) DestroyImage(T->Img), T->Img = Image();
+			const VkImageUsageFlags U = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			if( !CreateImage(T->Img, F, W, H, 1, 1, false, U) ) { LastError = GL_OUT_OF_MEMORY; T->Has = false; return; }
+			T->Has = true; T->IFormat = F == VK_FORMAT_R8_UNORM ? GL_R8 : F == VK_FORMAT_R8G8_UNORM ? GL_RG8 : GL_RGBA16F; T->P.MaxLevel = 0.f;
+		}
+		std::vector<uint8_t> Px0((size_t)W * H * Px, 0);
+		if( Data )
+		{
+			const size_t Row = ((size_t)W * Px + S.UnpackAlign - 1) / S.UnpackAlign * S.UnpackAlign;
+			for( int y = 0; y < H; y++ ) memcpy(&Px0[(size_t)y * W * Px], (const uint8_t*)Data + (size_t)y * Row, (size_t)W * Px);
+		}
+		UploadImageData(T->Img, 0, 0, 0, 0, W, H, Px0.data(), Px0.size());
+		return;
+	}
 	const bool Bgra = Format == 0x80E1;	// GL_BGRA_EXT
 	const int Comps = (Format == GL_RGBA || Bgra) ? 4 : Format == GL_RGB ? 3 : Format == GL_LUMINANCE_ALPHA ? 2 : (Format == GL_LUMINANCE || Format == GL_ALPHA) ? 1 : 0;
 	if( !Comps || Type != GL_UNSIGNED_BYTE ) { Logf("glTexImage2D: unsupported format 0x%x type 0x%x", Format, Type); LastError = GL_INVALID_ENUM; return; }
@@ -1981,3 +2045,354 @@ GLF(void) glTexImage2D(GLenum Target, GLint Level, GLint, GLsizei W, GLsizei H, 
 	}
 	UploadImageData(T->Img, 0, Level, 0, 0, W, H, Out.data(), Out.size());
 }
+
+// ---- 2D arrays, integer attributes and a few desktop GL 3.3 calls ------------------------------------------
+
+GLF(void) glTexStorage3D(GLenum Target, GLsizei Levels, GLenum IFormat, GLsizei W, GLsizei H, GLsizei Depth)
+{
+	Texture* T = CurTexture(Target);
+	if( !T || Target != GL_TEXTURE_2D_ARRAY ) return;
+	VkFormat F = FormatOf(IFormat);
+	if( F == VK_FORMAT_UNDEFINED ) { Logf("glTexStorage3D: unsupported format 0x%x", IFormat); LastError = GL_INVALID_ENUM; return; }
+	if( T->Has ) DestroyImage(T->Img), T->Img = Image();
+	const VkImageUsageFlags U = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	T->Img.Array = true;
+	if( !CreateImage(T->Img, F, W, H, Levels, Depth, false, U) ) { LastError = GL_OUT_OF_MEMORY; T->Has = false; return; }
+	T->Has = true; T->IFormat = IFormat;
+}
+GLF(void) glTexSubImage3D(GLenum Target, GLint Level, GLint X, GLint Y, GLint Z, GLsizei W, GLsizei H, GLsizei Depth, GLenum Format, GLenum Type, const void* Data)
+{
+	ProfScope Prof(ProfTex);
+	Texture* T = CurTexture(Target);
+	if( !T || !T->Has || !Data || Type != GL_UNSIGNED_BYTE || W <= 0 || H <= 0 ) return;
+	const size_t Px = TexelBytes(Format, Type);
+	const size_t Row = ((size_t)W * Px + S.UnpackAlign - 1) / S.UnpackAlign * S.UnpackAlign;
+	std::vector<uint8_t> Packed((size_t)W * H * Px);
+	for( int z = 0; z < Depth && Z + z < T->Img.Layers; z++ )
+	{
+		const uint8_t* Src = (const uint8_t*)Data + (size_t)z * Row * H;
+		for( int y = 0; y < H; y++ ) memcpy(&Packed[(size_t)y * W * Px], Src + (size_t)y * Row, (size_t)W * Px);
+		UploadImageData(T->Img, Z + z, Level, X, Y, W, H, Packed.data(), Packed.size());
+	}
+}
+GLF(void) glFramebufferTextureLayer(GLenum Target, GLenum Att, GLuint Tex, GLint, GLint Layer)
+{
+	Framebuffer* F = TargetFB(Target);
+	Attachment* A = F ? SlotOf(F, Att) : nullptr;
+	if( A ) { A->Kind = Tex ? 1 : 0; A->Id = Tex; A->Layer = Layer; }
+}
+GLF(void) glVertexAttribIPointer(GLuint I, GLint Size, GLenum Type, GLsizei Stride, const void* Ptr)
+{
+	if( I >= 16 ) return;
+	VAttrib& A = CurVAO().A[I];
+	A.Integer = true; A.Norm = false; A.Buf = S.ArrayBuf; A.Size = Size; A.Type = Type; A.Stride = Stride; A.Offset = (uintptr_t)Ptr;
+}
+GLF(void) glUniform2i(GLint L, GLint X, GLint Y) { GLint V[2] = {X, Y}; WriteUniform(L, 1, V, 2, 1); }
+GLF(void) glUniform4i(GLint L, GLint X, GLint Y, GLint Z, GLint W) { GLint V[4] = {X, Y, Z, W}; WriteUniform(L, 1, V, 4, 1); }
+// There is no stencil: these are accepted and do nothing.
+GLF(void) glStencilFunc(GLenum, GLint, GLuint) {}
+GLF(void) glStencilOp(GLenum, GLenum, GLenum) {}
+GLF(void) glStencilMask(GLuint) {}
+GLF(void) glClearStencil(GLint) {}
+GLF(void) glWaitSync(GLsync, GLbitfield, GLuint64) {}
+GLF(void) glFlush(void) {}
+extern "C" void glDrawBuffer(GLenum) {}
+
+
+// ---- the loader's table: every entry point behind one lock, with GL state per thread -----------------------
+
+namespace
+{
+// GL state is per context and each thread that draws has its own context: the state is swapped in on the
+// thread's first call after another thread's. One lock over everything (one command buffer, one queue).
+std::recursive_mutex GlLock;
+GLState* Owner = nullptr;
+struct Enter
+{
+	std::lock_guard<std::recursive_mutex> Guard{GlLock};
+	Enter()
+	{
+		static thread_local GLState* Mine = nullptr;
+		if( Mine && Mine == Owner ) return;
+		if( !Mine )
+		{
+			Mine = new GLState();
+			for( auto& A : Mine->AttribConst ) { A[0] = A[1] = A[2] = 0.f; A[3] = 1.f; }
+			if( !Owner ) { Owner = Mine; return; }	// the first context: what Init set up stays
+		}
+		*Owner = S;
+		S = *Mine;
+		Owner = Mine;
+	}
+};
+
+GLenum w_glGetError() { Enter E; return glGetError(); }
+const GLubyte* w_glGetStringi(GLenum a0, GLuint a1) { Enter E; return glGetStringi(a0, a1); }
+const GLubyte* w_glGetString(GLenum a0) { Enter E; return glGetString(a0); }
+void w_glGetIntegerv(GLenum a0, GLint* a1) { Enter E; return glGetIntegerv(a0, a1); }
+void w_glGetFloatv(GLenum a0, GLfloat* a1) { Enter E; return glGetFloatv(a0, a1); }
+void w_glPixelStorei(GLenum a0, GLint a1) { Enter E; return glPixelStorei(a0, a1); }
+void w_glEnable(GLenum a0) { Enter E; return glEnable(a0); }
+void w_glDisable(GLenum a0) { Enter E; return glDisable(a0); }
+void w_glBlendFunc(GLenum a0, GLenum a1) { Enter E; return glBlendFunc(a0, a1); }
+void w_glBlendFuncSeparate(GLenum a0, GLenum a1, GLenum a2, GLenum a3) { Enter E; return glBlendFuncSeparate(a0, a1, a2, a3); }
+void w_glDepthFunc(GLenum a0) { Enter E; return glDepthFunc(a0); }
+void w_glDepthMask(GLboolean a0) { Enter E; return glDepthMask(a0); }
+void w_glDepthRangef(GLfloat a0, GLfloat a1) { Enter E; return glDepthRangef(a0, a1); }
+void w_glCullFace(GLenum a0) { Enter E; return glCullFace(a0); }
+void w_glColorMask(GLboolean a0, GLboolean a1, GLboolean a2, GLboolean a3) { Enter E; return glColorMask(a0, a1, a2, a3); }
+void w_glPolygonOffset(GLfloat a0, GLfloat a1) { Enter E; return glPolygonOffset(a0, a1); }
+void w_glViewport(GLint a0, GLint a1, GLsizei a2, GLsizei a3) { Enter E; return glViewport(a0, a1, a2, a3); }
+void w_glScissor(GLint a0, GLint a1, GLsizei a2, GLsizei a3) { Enter E; return glScissor(a0, a1, a2, a3); }
+void w_glClearColor(GLfloat a0, GLfloat a1, GLfloat a2, GLfloat a3) { Enter E; return glClearColor(a0, a1, a2, a3); }
+void w_glClearDepthf(GLfloat a0) { Enter E; return glClearDepthf(a0); }
+void w_glVertexAttrib4f(GLuint a0, GLfloat a1, GLfloat a2, GLfloat a3, GLfloat a4) { Enter E; return glVertexAttrib4f(a0, a1, a2, a3, a4); }
+void w_glClear(GLbitfield a0) { Enter E; return glClear(a0); }
+void w_glClearBufferfv(GLenum a0, GLint a1, const GLfloat* a2) { Enter E; return glClearBufferfv(a0, a1, a2); }
+void w_glGenBuffers(GLsizei a0, GLuint* a1) { Enter E; return glGenBuffers(a0, a1); }
+void w_glDeleteBuffers(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteBuffers(a0, a1); }
+void w_glBindBuffer(GLenum a0, GLuint a1) { Enter E; return glBindBuffer(a0, a1); }
+void w_glBindBufferBase(GLenum a0, GLuint a1, GLuint a2) { Enter E; return glBindBufferBase(a0, a1, a2); }
+void w_glBufferData(GLenum a0, GLsizeiptr a1, const void* a2, GLenum a3) { Enter E; return glBufferData(a0, a1, a2, a3); }
+void w_glBufferSubData(GLenum a0, GLintptr a1, GLsizeiptr a2, const void* a3) { Enter E; return glBufferSubData(a0, a1, a2, a3); }
+void* w_glMapBufferRange(GLenum a0, GLintptr a1, GLsizeiptr a2, GLbitfield a3) { Enter E; return glMapBufferRange(a0, a1, a2, a3); }
+GLboolean w_glUnmapBuffer(GLenum a0) { Enter E; return glUnmapBuffer(a0); }
+void w_glGenVertexArrays(GLsizei a0, GLuint* a1) { Enter E; return glGenVertexArrays(a0, a1); }
+void w_glDeleteVertexArrays(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteVertexArrays(a0, a1); }
+void w_glBindVertexArray(GLuint a0) { Enter E; return glBindVertexArray(a0); }
+void w_glEnableVertexAttribArray(GLuint a0) { Enter E; return glEnableVertexAttribArray(a0); }
+void w_glDisableVertexAttribArray(GLuint a0) { Enter E; return glDisableVertexAttribArray(a0); }
+void w_glVertexAttribPointer(GLuint a0, GLint a1, GLenum a2, GLboolean a3, GLsizei a4, const void* a5) { Enter E; return glVertexAttribPointer(a0, a1, a2, a3, a4, a5); }
+void w_glVertexAttribDivisor(GLuint a0, GLuint a1) { Enter E; return glVertexAttribDivisor(a0, a1); }
+void w_glGenTextures(GLsizei a0, GLuint* a1) { Enter E; return glGenTextures(a0, a1); }
+void w_glDeleteTextures(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteTextures(a0, a1); }
+void w_glActiveTexture(GLenum a0) { Enter E; return glActiveTexture(a0); }
+void w_glBindTexture(GLenum a0, GLuint a1) { Enter E; return glBindTexture(a0, a1); }
+void w_glTexParameteri(GLenum a0, GLenum a1, GLint a2) { Enter E; return glTexParameteri(a0, a1, a2); }
+void w_glTexParameterf(GLenum a0, GLenum a1, GLfloat a2) { Enter E; return glTexParameterf(a0, a1, a2); }
+void w_glTexStorage2D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4) { Enter E; return glTexStorage2D(a0, a1, a2, a3, a4); }
+void w_glTexSubImage2D(GLenum a0, GLint a1, GLint a2, GLint a3, GLsizei a4, GLsizei a5, GLenum a6, GLenum a7, const void* a8) { Enter E; return glTexSubImage2D(a0, a1, a2, a3, a4, a5, a6, a7, a8); }
+void w_glCompressedTexSubImage2D(GLenum a0, GLint a1, GLint a2, GLint a3, GLsizei a4, GLsizei a5, GLenum a6, GLsizei a7, const void* a8) { Enter E; return glCompressedTexSubImage2D(a0, a1, a2, a3, a4, a5, a6, a7, a8); }
+void w_glGenSamplers(GLsizei a0, GLuint* a1) { Enter E; return glGenSamplers(a0, a1); }
+void w_glDeleteSamplers(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteSamplers(a0, a1); }
+void w_glBindSampler(GLuint a0, GLuint a1) { Enter E; return glBindSampler(a0, a1); }
+void w_glSamplerParameteri(GLuint a0, GLenum a1, GLint a2) { Enter E; return glSamplerParameteri(a0, a1, a2); }
+void w_glSamplerParameterf(GLuint a0, GLenum a1, GLfloat a2) { Enter E; return glSamplerParameterf(a0, a1, a2); }
+void w_glGenRenderbuffers(GLsizei a0, GLuint* a1) { Enter E; return glGenRenderbuffers(a0, a1); }
+void w_glDeleteRenderbuffers(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteRenderbuffers(a0, a1); }
+void w_glBindRenderbuffer(GLenum a0, GLuint a1) { Enter E; return glBindRenderbuffer(a0, a1); }
+void w_glRenderbufferStorage(GLenum a0, GLenum a1, GLsizei a2, GLsizei a3) { Enter E; return glRenderbufferStorage(a0, a1, a2, a3); }
+void w_glRenderbufferStorageMultisample(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4) { Enter E; return glRenderbufferStorageMultisample(a0, a1, a2, a3, a4); }
+void w_glGenFramebuffers(GLsizei a0, GLuint* a1) { Enter E; return glGenFramebuffers(a0, a1); }
+void w_glDeleteFramebuffers(GLsizei a0, const GLuint* a1) { Enter E; return glDeleteFramebuffers(a0, a1); }
+void w_glBindFramebuffer(GLenum a0, GLuint a1) { Enter E; return glBindFramebuffer(a0, a1); }
+void w_glFramebufferTexture2D(GLenum a0, GLenum a1, GLenum a2, GLuint a3, GLint a4) { Enter E; return glFramebufferTexture2D(a0, a1, a2, a3, a4); }
+void w_glFramebufferRenderbuffer(GLenum a0, GLenum a1, GLenum a2, GLuint a3) { Enter E; return glFramebufferRenderbuffer(a0, a1, a2, a3); }
+GLenum w_glCheckFramebufferStatus(GLenum a0) { Enter E; return glCheckFramebufferStatus(a0); }
+void w_glDrawBuffers(GLsizei a0, const GLenum* a1) { Enter E; return glDrawBuffers(a0, a1); }
+void w_glReadBuffer(GLenum a0) { Enter E; return glReadBuffer(a0); }
+void w_glInvalidateFramebuffer(GLenum a0, GLsizei a1, const GLenum* a2) { Enter E; return glInvalidateFramebuffer(a0, a1, a2); }
+void w_glFinish() { Enter E; return glFinish(); }
+void w_glGenerateMipmap(GLenum a0) { Enter E; return glGenerateMipmap(a0); }
+void w_glBlitFramebuffer(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5, GLint a6, GLint a7, GLbitfield a8, GLenum a9) { Enter E; return glBlitFramebuffer(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9); }
+void w_glReadPixels(GLint a0, GLint a1, GLsizei a2, GLsizei a3, GLenum a4, GLenum a5, void* a6) { Enter E; return glReadPixels(a0, a1, a2, a3, a4, a5, a6); }
+GLuint w_glCreateShader(GLenum a0) { Enter E; return glCreateShader(a0); }
+void w_glDeleteShader(GLuint a0) { Enter E; return glDeleteShader(a0); }
+void w_glShaderSource(GLuint a0, GLsizei a1, const GLchar* const* a2, const GLint* a3) { Enter E; return glShaderSource(a0, a1, a2, a3); }
+void w_glCompileShader(GLuint a0) { Enter E; return glCompileShader(a0); }
+void w_glGetShaderiv(GLuint a0, GLenum a1, GLint* a2) { Enter E; return glGetShaderiv(a0, a1, a2); }
+void w_glGetShaderInfoLog(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3) { Enter E; return glGetShaderInfoLog(a0, a1, a2, a3); }
+void w_glGetShaderSource(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3) { Enter E; return glGetShaderSource(a0, a1, a2, a3); }
+GLuint w_glCreateProgram() { Enter E; return glCreateProgram(); }
+void w_glDeleteProgram(GLuint a0) { Enter E; return glDeleteProgram(a0); }
+void w_glAttachShader(GLuint a0, GLuint a1) { Enter E; return glAttachShader(a0, a1); }
+void w_glBindAttribLocation(GLuint a0, GLuint a1, const GLchar* a2) { Enter E; return glBindAttribLocation(a0, a1, a2); }
+void w_glLinkProgram(GLuint a0) { Enter E; return glLinkProgram(a0); }
+void w_glGetProgramiv(GLuint a0, GLenum a1, GLint* a2) { Enter E; return glGetProgramiv(a0, a1, a2); }
+void w_glGetProgramInfoLog(GLuint a0, GLsizei a1, GLsizei* a2, GLchar* a3) { Enter E; return glGetProgramInfoLog(a0, a1, a2, a3); }
+void w_glProgramBinary(GLuint a0, GLenum a1, const void* a2, GLsizei a3) { Enter E; return glProgramBinary(a0, a1, a2, a3); }
+void w_glGetProgramBinary(GLuint a0, GLsizei a1, GLsizei* a2, GLenum* a3, void* a4) { Enter E; return glGetProgramBinary(a0, a1, a2, a3, a4); }
+void w_glMaxShaderCompilerThreadsKHR(GLuint a0) { Enter E; return glMaxShaderCompilerThreadsKHR(a0); }
+void w_glUseProgram(GLuint a0) { Enter E; return glUseProgram(a0); }
+GLint w_glGetUniformLocation(GLuint a0, const GLchar* a1) { Enter E; return glGetUniformLocation(a0, a1); }
+GLuint w_glGetUniformBlockIndex(GLuint a0, const GLchar* a1) { Enter E; return glGetUniformBlockIndex(a0, a1); }
+void w_glUniformBlockBinding(GLuint a0, GLuint a1, GLuint a2) { Enter E; return glUniformBlockBinding(a0, a1, a2); }
+void w_glUniform1i(GLint a0, GLint a1) { Enter E; return glUniform1i(a0, a1); }
+void w_glUniform1ui(GLint a0, GLuint a1) { Enter E; return glUniform1ui(a0, a1); }
+void w_glUniform1f(GLint a0, GLfloat a1) { Enter E; return glUniform1f(a0, a1); }
+void w_glUniform2f(GLint a0, GLfloat a1, GLfloat a2) { Enter E; return glUniform2f(a0, a1, a2); }
+void w_glUniform4f(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3, GLfloat a4) { Enter E; return glUniform4f(a0, a1, a2, a3, a4); }
+void w_glUniform3fv(GLint a0, GLsizei a1, const GLfloat* a2) { Enter E; return glUniform3fv(a0, a1, a2); }
+void w_glUniform4fv(GLint a0, GLsizei a1, const GLfloat* a2) { Enter E; return glUniform4fv(a0, a1, a2); }
+void w_glUniform1fv(GLint a0, GLsizei a1, const GLfloat* a2) { Enter E; return glUniform1fv(a0, a1, a2); }
+void w_glUniformMatrix3fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3) { Enter E; return glUniformMatrix3fv(a0, a1, a2, a3); }
+void w_glUniformMatrix4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat* a3) { Enter E; return glUniformMatrix4fv(a0, a1, a2, a3); }
+void w_glDrawArrays(GLenum a0, GLint a1, GLsizei a2) { Enter E; return glDrawArrays(a0, a1, a2); }
+void w_glDrawElements(GLenum a0, GLsizei a1, GLenum a2, const void* a3) { Enter E; return glDrawElements(a0, a1, a2, a3); }
+void w_glDrawRangeElements(GLenum a0, GLuint a1, GLuint a2, GLsizei a3, GLenum a4, const void* a5) { Enter E; return glDrawRangeElements(a0, a1, a2, a3, a4, a5); }
+void w_glDrawElementsInstanced(GLenum a0, GLsizei a1, GLenum a2, const void* a3, GLsizei a4) { Enter E; return glDrawElementsInstanced(a0, a1, a2, a3, a4); }
+void w_glDrawElementsBaseVertexOES(GLenum a0, GLsizei a1, GLenum a2, const void* a3, GLint a4) { Enter E; return glDrawElementsBaseVertexOES(a0, a1, a2, a3, a4); }
+GLsync w_glFenceSync(GLenum a0, GLbitfield a1) { Enter E; return glFenceSync(a0, a1); }
+GLenum w_glClientWaitSync(GLsync a0, GLbitfield a1, GLuint64 a2) { Enter E; return glClientWaitSync(a0, a1, a2); }
+void w_glDeleteSync(GLsync a0) { Enter E; return glDeleteSync(a0); }
+void w_glFrontFace(GLenum a0) { Enter E; return glFrontFace(a0); }
+void w_glDetachShader(GLuint a0, GLuint a1) { Enter E; return glDetachShader(a0, a1); }
+void w_glUniform3f(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3) { Enter E; return glUniform3f(a0, a1, a2, a3); }
+void w_glVertexAttrib1f(GLuint a0, GLfloat a1) { Enter E; return glVertexAttrib1f(a0, a1); }
+void w_glGetShaderPrecisionFormat(GLenum a0, GLenum a1, GLint* a2, GLint* a3) { Enter E; return glGetShaderPrecisionFormat(a0, a1, a2, a3); }
+void w_glTexImage2D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLsizei a4, GLint a5, GLenum a6, GLenum a7, const void* a8) { Enter E; return glTexImage2D(a0, a1, a2, a3, a4, a5, a6, a7, a8); }
+void w_glTexStorage3D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4, GLsizei a5) { Enter E; return glTexStorage3D(a0, a1, a2, a3, a4, a5); }
+void w_glTexSubImage3D(GLenum a0, GLint a1, GLint a2, GLint a3, GLint a4, GLsizei a5, GLsizei a6, GLsizei a7, GLenum a8, GLenum a9, const void* a10) { Enter E; return glTexSubImage3D(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10); }
+void w_glFramebufferTextureLayer(GLenum a0, GLenum a1, GLuint a2, GLint a3, GLint a4) { Enter E; return glFramebufferTextureLayer(a0, a1, a2, a3, a4); }
+void w_glVertexAttribIPointer(GLuint a0, GLint a1, GLenum a2, GLsizei a3, const void* a4) { Enter E; return glVertexAttribIPointer(a0, a1, a2, a3, a4); }
+void w_glUniform2i(GLint a0, GLint a1, GLint a2) { Enter E; return glUniform2i(a0, a1, a2); }
+void w_glUniform4i(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4) { Enter E; return glUniform4i(a0, a1, a2, a3, a4); }
+void w_glStencilFunc(GLenum a0, GLint a1, GLuint a2) { Enter E; return glStencilFunc(a0, a1, a2); }
+void w_glStencilOp(GLenum a0, GLenum a1, GLenum a2) { Enter E; return glStencilOp(a0, a1, a2); }
+void w_glStencilMask(GLuint a0) { Enter E; return glStencilMask(a0); }
+void w_glClearStencil(GLint a0) { Enter E; return glClearStencil(a0); }
+void w_glWaitSync(GLsync a0, GLbitfield a1, GLuint64 a2) { Enter E; return glWaitSync(a0, a1, a2); }
+void w_glFlush() { Enter E; return glFlush(); }
+void w_glDrawBuffer(GLenum a0) { Enter E; return glDrawBuffer(a0); }
+}  // namespace
+
+void* glesvk_GetProcAddress(const char* Name)
+{
+	struct E { const char* N; void* F; };
+	static const E Table[] = {
+		{"glDrawElementsBaseVertexEXT", (void*)&w_glDrawElementsBaseVertexOES},
+		{"glGetError", (void*)&w_glGetError},
+		{"glGetStringi", (void*)&w_glGetStringi},
+		{"glGetString", (void*)&w_glGetString},
+		{"glGetIntegerv", (void*)&w_glGetIntegerv},
+		{"glGetFloatv", (void*)&w_glGetFloatv},
+		{"glPixelStorei", (void*)&w_glPixelStorei},
+		{"glEnable", (void*)&w_glEnable},
+		{"glDisable", (void*)&w_glDisable},
+		{"glBlendFunc", (void*)&w_glBlendFunc},
+		{"glBlendFuncSeparate", (void*)&w_glBlendFuncSeparate},
+		{"glDepthFunc", (void*)&w_glDepthFunc},
+		{"glDepthMask", (void*)&w_glDepthMask},
+		{"glDepthRangef", (void*)&w_glDepthRangef},
+		{"glCullFace", (void*)&w_glCullFace},
+		{"glColorMask", (void*)&w_glColorMask},
+		{"glPolygonOffset", (void*)&w_glPolygonOffset},
+		{"glViewport", (void*)&w_glViewport},
+		{"glScissor", (void*)&w_glScissor},
+		{"glClearColor", (void*)&w_glClearColor},
+		{"glClearDepthf", (void*)&w_glClearDepthf},
+		{"glVertexAttrib4f", (void*)&w_glVertexAttrib4f},
+		{"glClear", (void*)&w_glClear},
+		{"glClearBufferfv", (void*)&w_glClearBufferfv},
+		{"glGenBuffers", (void*)&w_glGenBuffers},
+		{"glDeleteBuffers", (void*)&w_glDeleteBuffers},
+		{"glBindBuffer", (void*)&w_glBindBuffer},
+		{"glBindBufferBase", (void*)&w_glBindBufferBase},
+		{"glBufferData", (void*)&w_glBufferData},
+		{"glBufferSubData", (void*)&w_glBufferSubData},
+		{"glMapBufferRange", (void*)&w_glMapBufferRange},
+		{"glUnmapBuffer", (void*)&w_glUnmapBuffer},
+		{"glGenVertexArrays", (void*)&w_glGenVertexArrays},
+		{"glDeleteVertexArrays", (void*)&w_glDeleteVertexArrays},
+		{"glBindVertexArray", (void*)&w_glBindVertexArray},
+		{"glEnableVertexAttribArray", (void*)&w_glEnableVertexAttribArray},
+		{"glDisableVertexAttribArray", (void*)&w_glDisableVertexAttribArray},
+		{"glVertexAttribPointer", (void*)&w_glVertexAttribPointer},
+		{"glVertexAttribDivisor", (void*)&w_glVertexAttribDivisor},
+		{"glGenTextures", (void*)&w_glGenTextures},
+		{"glDeleteTextures", (void*)&w_glDeleteTextures},
+		{"glActiveTexture", (void*)&w_glActiveTexture},
+		{"glBindTexture", (void*)&w_glBindTexture},
+		{"glTexParameteri", (void*)&w_glTexParameteri},
+		{"glTexParameterf", (void*)&w_glTexParameterf},
+		{"glTexStorage2D", (void*)&w_glTexStorage2D},
+		{"glTexSubImage2D", (void*)&w_glTexSubImage2D},
+		{"glCompressedTexSubImage2D", (void*)&w_glCompressedTexSubImage2D},
+		{"glGenSamplers", (void*)&w_glGenSamplers},
+		{"glDeleteSamplers", (void*)&w_glDeleteSamplers},
+		{"glBindSampler", (void*)&w_glBindSampler},
+		{"glSamplerParameteri", (void*)&w_glSamplerParameteri},
+		{"glSamplerParameterf", (void*)&w_glSamplerParameterf},
+		{"glGenRenderbuffers", (void*)&w_glGenRenderbuffers},
+		{"glDeleteRenderbuffers", (void*)&w_glDeleteRenderbuffers},
+		{"glBindRenderbuffer", (void*)&w_glBindRenderbuffer},
+		{"glRenderbufferStorage", (void*)&w_glRenderbufferStorage},
+		{"glRenderbufferStorageMultisample", (void*)&w_glRenderbufferStorageMultisample},
+		{"glGenFramebuffers", (void*)&w_glGenFramebuffers},
+		{"glDeleteFramebuffers", (void*)&w_glDeleteFramebuffers},
+		{"glBindFramebuffer", (void*)&w_glBindFramebuffer},
+		{"glFramebufferTexture2D", (void*)&w_glFramebufferTexture2D},
+		{"glFramebufferRenderbuffer", (void*)&w_glFramebufferRenderbuffer},
+		{"glCheckFramebufferStatus", (void*)&w_glCheckFramebufferStatus},
+		{"glDrawBuffers", (void*)&w_glDrawBuffers},
+		{"glReadBuffer", (void*)&w_glReadBuffer},
+		{"glInvalidateFramebuffer", (void*)&w_glInvalidateFramebuffer},
+		{"glFinish", (void*)&w_glFinish},
+		{"glGenerateMipmap", (void*)&w_glGenerateMipmap},
+		{"glBlitFramebuffer", (void*)&w_glBlitFramebuffer},
+		{"glReadPixels", (void*)&w_glReadPixels},
+		{"glCreateShader", (void*)&w_glCreateShader},
+		{"glDeleteShader", (void*)&w_glDeleteShader},
+		{"glShaderSource", (void*)&w_glShaderSource},
+		{"glCompileShader", (void*)&w_glCompileShader},
+		{"glGetShaderiv", (void*)&w_glGetShaderiv},
+		{"glGetShaderInfoLog", (void*)&w_glGetShaderInfoLog},
+		{"glGetShaderSource", (void*)&w_glGetShaderSource},
+		{"glCreateProgram", (void*)&w_glCreateProgram},
+		{"glDeleteProgram", (void*)&w_glDeleteProgram},
+		{"glAttachShader", (void*)&w_glAttachShader},
+		{"glBindAttribLocation", (void*)&w_glBindAttribLocation},
+		{"glLinkProgram", (void*)&w_glLinkProgram},
+		{"glGetProgramiv", (void*)&w_glGetProgramiv},
+		{"glGetProgramInfoLog", (void*)&w_glGetProgramInfoLog},
+		{"glProgramBinary", (void*)&w_glProgramBinary},
+		{"glGetProgramBinary", (void*)&w_glGetProgramBinary},
+		{"glMaxShaderCompilerThreadsKHR", (void*)&w_glMaxShaderCompilerThreadsKHR},
+		{"glUseProgram", (void*)&w_glUseProgram},
+		{"glGetUniformLocation", (void*)&w_glGetUniformLocation},
+		{"glGetUniformBlockIndex", (void*)&w_glGetUniformBlockIndex},
+		{"glUniformBlockBinding", (void*)&w_glUniformBlockBinding},
+		{"glUniform1i", (void*)&w_glUniform1i},
+		{"glUniform1ui", (void*)&w_glUniform1ui},
+		{"glUniform1f", (void*)&w_glUniform1f},
+		{"glUniform2f", (void*)&w_glUniform2f},
+		{"glUniform4f", (void*)&w_glUniform4f},
+		{"glUniform3fv", (void*)&w_glUniform3fv},
+		{"glUniform4fv", (void*)&w_glUniform4fv},
+		{"glUniform1fv", (void*)&w_glUniform1fv},
+		{"glUniformMatrix3fv", (void*)&w_glUniformMatrix3fv},
+		{"glUniformMatrix4fv", (void*)&w_glUniformMatrix4fv},
+		{"glDrawArrays", (void*)&w_glDrawArrays},
+		{"glDrawElements", (void*)&w_glDrawElements},
+		{"glDrawRangeElements", (void*)&w_glDrawRangeElements},
+		{"glDrawElementsInstanced", (void*)&w_glDrawElementsInstanced},
+		{"glDrawElementsBaseVertexOES", (void*)&w_glDrawElementsBaseVertexOES},
+		{"glFenceSync", (void*)&w_glFenceSync},
+		{"glClientWaitSync", (void*)&w_glClientWaitSync},
+		{"glDeleteSync", (void*)&w_glDeleteSync},
+		{"glFrontFace", (void*)&w_glFrontFace},
+		{"glDetachShader", (void*)&w_glDetachShader},
+		{"glUniform3f", (void*)&w_glUniform3f},
+		{"glVertexAttrib1f", (void*)&w_glVertexAttrib1f},
+		{"glGetShaderPrecisionFormat", (void*)&w_glGetShaderPrecisionFormat},
+		{"glTexImage2D", (void*)&w_glTexImage2D},
+		{"glTexStorage3D", (void*)&w_glTexStorage3D},
+		{"glTexSubImage3D", (void*)&w_glTexSubImage3D},
+		{"glFramebufferTextureLayer", (void*)&w_glFramebufferTextureLayer},
+		{"glVertexAttribIPointer", (void*)&w_glVertexAttribIPointer},
+		{"glUniform2i", (void*)&w_glUniform2i},
+		{"glUniform4i", (void*)&w_glUniform4i},
+		{"glStencilFunc", (void*)&w_glStencilFunc},
+		{"glStencilOp", (void*)&w_glStencilOp},
+		{"glStencilMask", (void*)&w_glStencilMask},
+		{"glClearStencil", (void*)&w_glClearStencil},
+		{"glWaitSync", (void*)&w_glWaitSync},
+		{"glFlush", (void*)&w_glFlush},
+		{"glDrawBuffer", (void*)&w_glDrawBuffer},
+	};
+	for( const E& X : Table ) if( !strcmp(X.N, Name) ) return X.F;
+	return nullptr;
+}
+
+extern "C" void glesvk_LockedSwapBuffers(void) { Enter E; glesvk_SwapBuffers(); }
+extern "C" void glesvk_LockedSetWindowSize(int W, int H) { Enter E; glesvk_SetWindowSize(W, H); }
